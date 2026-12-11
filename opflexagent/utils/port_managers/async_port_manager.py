@@ -143,6 +143,7 @@ class AsyncPortManager(base.PortManagerBase, rpc.OpenstackRpcMixin):
         LOG.info("Unschedule update request for devices %s", device_ids)
         for device_id in device_ids:
             self.pending_requests.pop_by_device_id(device_id)
+            self.response_by_device_id.pop(device_id, None)
 
     def _setup_rpc(self):
         self.context = context.get_admin_context_without_session()

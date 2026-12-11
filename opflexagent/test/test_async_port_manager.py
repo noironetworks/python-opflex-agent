@@ -207,3 +207,13 @@ class TestAsyncPortManager(base.BaseTestCase):
                         self.manager.pending_requests_by_request_id)
         self.assertTrue(update[1]['request_id'] not in
                         self.manager.pending_requests_by_request_id)
+
+    def test_unschedule_discards_buffered_and_late_response(self):
+        self.manager.schedule_update({'port', 'other'})
+        responses = self._get_device_requests(['port', 'other'])
+        self.manager._opflex_endpoint_update(mock.Mock(), responses)
+        self.manager.unschedule_update({'port'})
+        self.assertNotIn('port', self.manager.response_by_device_id)
+        self.assertIn('other', self.manager.response_by_device_id)
+        self.manager._opflex_endpoint_update(mock.Mock(), responses[:1])
+        self.assertNotIn('port', self.manager.response_by_device_id)

@@ -17,6 +17,7 @@ from unittest import mock
 sys.modules["apicapi"] = mock.Mock()  # noqa
 sys.modules["pyinotify"] = mock.Mock()  # noqa
 
+from opflexagent.utils.bridge_managers.ovs_lib import OVSBridge
 from opflexagent.utils.bridge_managers import ovs_manager
 
 from neutron.conf.agent import dhcp as dhcp_config
@@ -81,15 +82,16 @@ class TestOVSManager(base.BaseTestCase):
     def test_scan_ports(self):
         # Nothing new
         curr = set(['1', '2', '3', '4'])
-        self.manager.int_br.get_vif_port_set = mock.Mock(return_value=curr)
+        self.manager.int_br.get_vif_port_rows = mock.Mock(
+            return_value={port: {port} for port in curr})
         res = self.manager.scan_ports(curr)
         self.assertEqual({'current': curr}, res)
         self.assertEqual(4, self.manager.int_br_device_count)
 
         # Ports added
         new_curr = curr | set(['5', '6'])
-        self.manager.int_br.get_vif_port_set = mock.Mock(
-            return_value=new_curr)
+        self.manager.int_br.get_vif_port_rows = mock.Mock(
+            return_value={port: {port} for port in new_curr})
         res = self.manager.scan_ports(curr)
         self.assertEqual({'current': new_curr, 'added': set(['5', '6']),
                           'removed': set()}, res)
@@ -97,20 +99,101 @@ class TestOVSManager(base.BaseTestCase):
 
         # Ports removed
         new_curr = curr - set(['1', '4'])
-        self.manager.int_br.get_vif_port_set = mock.Mock(
-            return_value=new_curr)
+        self.manager.int_br.get_vif_port_rows = mock.Mock(
+            return_value={port: {port} for port in new_curr})
         res = self.manager.scan_ports(curr)
         self.assertEqual({'current': new_curr, 'added': set(),
                           'removed': set(['1', '4'])}, res)
         self.assertEqual(2, self.manager.int_br_device_count)
 
         # Ports updated
-        self.manager.int_br.get_vif_port_set = mock.Mock(return_value=curr)
+        self.manager.int_br.get_vif_port_rows = mock.Mock(
+            return_value={port: {port} for port in curr})
         res = self.manager.scan_ports(curr, updated_ports=set(['1', '3', '5']))
         self.assertEqual({'current': curr, 'updated': set(['1', '3'])}, res)
 
         res = self.manager.scan_ports(curr, updated_ports=set(['5']))
         self.assertEqual({'current': curr}, res)
+
+    def test_scan_replaced_vif_with_and_without_update(self):
+        for updates in (set(), {'port'}):
+            with self.subTest(updates=updates):
+                self.manager._vif_port_rows = {}
+                self.manager.int_br.get_vif_port_rows.side_effect = [
+                    {'port': {'old-row'}},
+                    {'port': {'new-row'}},
+                    {'port': {'new-row'}},
+                ]
+                self.manager.scan_ports({'port'})
+                result = self.manager.scan_ports({'port'}, updates.copy())
+                self.assertEqual({'port'}, result.get('replaced'))
+                self.assertEqual({'port'}, result['current'])
+                self.assertEqual(
+                    updates, result.get('updated', set()))
+                self.assertNotIn(
+                    'replaced', self.manager.scan_ports({'port'}))
+
+    def test_scan_replaced_vif_while_other_ports_change(self):
+        self.manager.int_br.get_vif_port_rows.side_effect = [
+            {'port': {'old-row'}, 'removed': {'removed-row'}},
+            {'port': {'new-row'}, 'added': {'added-row'}},
+        ]
+        self.manager.scan_ports({'port', 'removed'})
+        result = self.manager.scan_ports({'port', 'removed'})
+        self.assertEqual({'port'}, result.get('replaced'))
+        self.assertEqual({'added'}, result['added'])
+        self.assertEqual({'removed'}, result['removed'])
+
+    def test_scan_unchanged_vif_update_and_surviving_duplicate(self):
+        self.manager.int_br.get_vif_port_rows.side_effect = [
+            {'port': {'row-a', 'row-b'}},
+            {'port': {'row-b', 'row-a'}},
+            {'port': {'row-a'}},
+        ]
+        self.manager.scan_ports({'port'})
+        result = self.manager.scan_ports({'port'}, {'port'})
+        self.assertEqual({'current': {'port'}, 'updated': {'port'}}, result)
+        self.assertEqual(
+            {'current': {'port'}}, self.manager.scan_ports({'port'}))
+
+    def test_scan_observed_absence_and_resync_do_not_replace(self):
+        self.manager.int_br.get_vif_port_rows.side_effect = [
+            {'port': {'old-row'}}, {}, {'port': {'new-row'}},
+            {'port': {'restart-row'}},
+        ]
+        self.manager.scan_ports({'port'})
+        self.assertEqual(
+            {'current': set(), 'added': set(), 'removed': {'port'}},
+            self.manager.scan_ports({'port'}))
+        for unused in range(2):
+            self.assertEqual(
+                {'current': {'port'}, 'added': {'port'}, 'removed': set()},
+                self.manager.scan_ports(set()))
+
+    def test_vif_port_rows_filtering_and_reused_ofport(self):
+        rows = [
+            {'_uuid': 'valid-row', 'name': 'tap-valid', 'ofport': 7,
+             'external_ids': {'iface-id': 'port', 'attached-mac': 'mac'}},
+            {'_uuid': 'duplicate-row', 'name': 'tap-duplicate', 'ofport': 8,
+             'external_ids': {'iface-id': 'port', 'attached-mac': 'mac'}},
+            {'_uuid': 'patch-row', 'name': 'qpi-port', 'ofport': 9,
+             'external_ids': {'iface-id': 'port'}},
+            {'_uuid': 'invalid-row', 'name': 'tap-invalid', 'ofport': -1,
+             'external_ids': {'iface-id': 'invalid', 'attached-mac': 'mac'}},
+            {'_uuid': 'unassigned-row', 'name': 'tap-unassigned', 'ofport': [],
+             'external_ids': {'iface-id': 'unassigned',
+                              'attached-mac': 'mac'}},
+        ]
+        bridge = self.manager.int_br
+        bridge.get_ports_attributes.return_value = rows
+        bridge.portid_from_external_ids.side_effect = (
+            lambda external_ids: external_ids.get('iface-id'))
+        get_rows = OVSBridge.get_vif_port_rows
+        self.assertEqual(
+            {'port': {'valid-row', 'duplicate-row'}}, get_rows(bridge))
+        bridge.get_ports_attributes.return_value = [
+            dict(rows[0], _uuid='replacement-row')]
+        self.assertEqual({'port': {'replacement-row'}}, get_rows(bridge))
 
     def test_add_delete_patch_ports(self):
         self.manager.add_patch_ports(['port_id4321XXXXX', 'port_id5432XXXXX'])

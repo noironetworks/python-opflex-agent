@@ -32,6 +32,7 @@ class OvsManager(bridge_manager_base.BridgeManagerBase,
 
     def __init__(self):
         super(OvsManager, self).__init__()
+        self._vif_port_rows = {}
 
     def initialize(self, host, conf, agent_state):
         ovs_config = conf.OVS
@@ -94,9 +95,24 @@ class OvsManager(bridge_manager_base.BridgeManagerBase,
                              actions="drop")
 
     def scan_ports(self, registered_ports, updated_ports=None, em=None):
-        cur_ports = self.int_br.get_vif_port_set()
+        port_rows = self.int_br.get_vif_port_rows()
+        cur_ports = set(port_rows)
+        replaced = {
+            port_id for port_id in cur_ports & registered_ports
+            if port_id in self._vif_port_rows and
+            self._vif_port_rows[port_id].isdisjoint(port_rows[port_id])
+        }
+        for port_id in sorted(replaced):
+            LOG.info("VIF interface replaced for port %(port)s: "
+                     "old rows=%(old)s, new rows=%(new)s",
+                     {'port': port_id,
+                      'old': sorted(self._vif_port_rows[port_id]),
+                      'new': sorted(port_rows[port_id])})
+        self._vif_port_rows = port_rows
         self.int_br_device_count = len(cur_ports)
         port_info = {'current': cur_ports}
+        if replaced:
+            port_info['replaced'] = replaced
         updated_ports = updated_ports or set()
         if updated_ports:
             # Some updated ports might have been removed in the
