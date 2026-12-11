@@ -102,6 +102,8 @@ class GBPOpflexAgent(sg_rpc.SecurityGroupAgentRpcCallbackMixin,
 
         # Stores port update notifications for processing in main rpc loop
         self.updated_ports = set()
+        # Retain replacements across resyncs until DOWN/cleanup succeeds.
+        self._pending_replacements = set()
         # Stores port delete notifications
         self.deleted_ports = set()
         # Stores VRF update notifications
@@ -225,6 +227,7 @@ class GBPOpflexAgent(sg_rpc.SecurityGroupAgentRpcCallbackMixin,
     def _agent_has_updates(self, polling_manager):
         return (polling_manager.is_polling_required or
                 self.updated_ports or
+                self._pending_replacements or
                 self.deleted_ports or
                 self.updated_vrf or
                 self.updated_snat or
@@ -236,6 +239,8 @@ class GBPOpflexAgent(sg_rpc.SecurityGroupAgentRpcCallbackMixin,
         return (port_info.get('added') or
                 port_info.get('removed') or
                 port_info.get('updated') or
+                port_info.get('replaced') or
+                self._pending_replacements or
                 port_info.get('vrf_updated') or
                 port_info.get('snat_updated'))
 
@@ -302,6 +307,24 @@ class GBPOpflexAgent(sg_rpc.SecurityGroupAgentRpcCallbackMixin,
     def process_network_ports(self, port_info, ovs_restarted):
         resync_a = False
         resync_b = False
+        self._pending_replacements.update(port_info.get('replaced', ()))
+        for device in sorted(self._pending_replacements):
+            LOG.info("Processing VIF replacement for port %s: "
+                     "reporting DOWN before reconfiguration", device)
+            if self.treat_devices_removed({device}):
+                LOG.error("VIF replacement cleanup failed for port %s; "
+                          "deferring reconfiguration until retry", device)
+                return True
+            self._pending_replacements.discard(device)
+            removed = port_info.get('removed', set())
+            was_removed = device in removed
+            removed.discard(device)
+            if device in port_info['current'] and not was_removed:
+                port_info.setdefault('added', set()).add(device)
+            else:
+                port_info.get('added', set()).discard(device)
+                port_info.get('updated', set()).discard(device)
+            LOG.info("VIF replacement cleanup completed for port %s", device)
         self.sg_agent.setup_port_filters(port_info.get('added', set()),
                                          port_info.get('updated', set()))
         # VIF wiring needs to be performed always for 'new' devices.
@@ -583,6 +606,10 @@ class GBPOpflexAgent(sg_rpc.SecurityGroupAgentRpcCallbackMixin,
             reg_ports = (set() if ovs_restarted else ports)
             port_info = self.bridge_manager.scan_ports(
                 reg_ports, updated_ports_copy, self.ep_manager)
+            self._pending_replacements.update(port_info.get('replaced', ()))
+            if self._pending_replacements:
+                self.port_manager.unschedule_update(
+                    self._pending_replacements)
             removed_eps = (self.ep_manager.get_registered_endpoints() -
                            port_info['current'])
             # Handle EP file persistence on restart for VPP

@@ -16,10 +16,12 @@ from neutron.agent.common import ovs_lib
 
 from neutron.plugins.ml2.drivers.openvswitch.agent.common import config
 from opflexagent import config  # noqa
+from oslo_log import log as logging
 
 
 INVALID_OFPORT = ovs_lib.INVALID_OFPORT
 UNASSIGNED_OFPORT = ovs_lib.UNASSIGNED_OFPORT
+LOG = logging.getLogger(__name__)
 
 
 class OVSBridge(ovs_lib.OVSBridge):
@@ -27,6 +29,25 @@ class OVSBridge(ovs_lib.OVSBridge):
     def __init__(self, *args, **kwargs):
         self._transaction = None
         super(OVSBridge, self).__init__(*args, **kwargs)
+
+    def get_vif_port_rows(self):
+        """Return eligible Interface row identities grouped by port ID."""
+        ports = {}
+        results = self.get_ports_attributes(
+            'Interface', columns=['_uuid', 'name', 'external_ids', 'ofport'],
+            if_exists=True)
+        for result in results:
+            if result['ofport'] == UNASSIGNED_OFPORT:
+                LOG.warning("Found not yet ready openvswitch port: %s",
+                            result['name'])
+            elif result['ofport'] == INVALID_OFPORT:
+                LOG.warning("Found failed openvswitch port: %s",
+                            result['name'])
+            elif 'attached-mac' in result['external_ids']:
+                port_id = self.portid_from_external_ids(result['external_ids'])
+                if port_id:
+                    ports.setdefault(port_id, set()).add(str(result['_uuid']))
+        return ports
 
     @contextlib.contextmanager
     def ovsdb_transaction(self):
